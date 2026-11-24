@@ -1,0 +1,23 @@
+# =============================================================================
+# tf-git-modules.yml — Prépare l'accès aux modules Terraform versionnés dans un
+# dépôt Azure Repos du même projet (ex. templates//modules/<m>?ref=vX.Y.Z).
+#
+# Les sources de modules restent en SSH (accès local des équipes). En pipeline,
+# git les réécrit en HTTPS et s'authentifie avec le jeton du job. Le jeton n'est
+# jamais écrit sur disque : il n'est passé qu'aux étapes terraform init et Checkov
+# qui téléchargent les modules (variables GIT_CONFIG_* de leur env).
+#
+# Le job doit référencer le dépôt des modules (resources.repositories + uses)
+# pour que le jeton y ait accès lorsque « Limit job authorization scope » est actif.
+# =============================================================================
+
+steps:
+  - bash: |
+      set -euo pipefail
+      org="$(basename "${SYSTEM_COLLECTIONURI%/}")"
+      echo "##vso[task.setvariable variable=TfGitSshPrefix]ssh://git@ssh.dev.azure.com/v3/${org}/${SYSTEM_TEAMPROJECT}/"
+      echo "##vso[task.setvariable variable=TfGitHttpsPrefix]${SYSTEM_COLLECTIONURI%/}/${SYSTEM_TEAMPROJECT}/_git/"
+    displayName: Prepare git access to Terraform modules
+    env:
+      SYSTEM_COLLECTIONURI: $(System.CollectionUri)
+      SYSTEM_TEAMPROJECT: $(System.TeamProject)

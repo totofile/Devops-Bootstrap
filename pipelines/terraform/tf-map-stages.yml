@@ -1,0 +1,105 @@
+# =============================================================================
+# tf-map-stages.yml — Orchestrateur DAG explicite : un stage Plan et un stage Apply
+# par couple layer/environnement, avec des dépendances multiples et inter-environnements.
+# Aucun destroy dans ce dépôt.
+#
+# À utiliser quand tf-map-layers-envs.yml ne suffit pas : un layer a plusieurs parents,
+# ou un parent dans un autre environnement (ex. stockage DEV qui consomme le réseau REC).
+#
+# Chaîne : Plan et Apply de chaque parent → Plan_<layer>_<env> → Apply_<layer>_<env>.
+# Un Apply parent « Skipped » (PR ou plan sans changement) n'empêche pas le Plan enfant ;
+# un Plan parent non réussi l'empêche, ce qui bloque aussi toute la descendance.
+# =============================================================================
+
+parameters:
+  # Suffixe du variable group <prefix>-<workload> et, par défaut, dossier platform/<workload>.
+  - name: workload
+    type: string
+
+  # Dossier des layers relatif à la racine du dépôt appelant. Vide : platform/<workload>.
+  - name: layersPath
+    type: string
+    default: ''
+
+  # Alias des dépôts de modules git (voir tf-git-modules.yml).
+  - name: moduleRepositories
+    type: object
+    default: []
+
+  # Liste de { layer, env, dependsOn } ; dependsOn obligatoire : chaîne '<layer>@<env>' séparés par des virgules,
+  # '' pour une racine. Chaîne et non liste : ADO ne sait pas mesurer une liste imbriquée dans un élément de boucle.
+  # Chaque parent doit aussi figurer dans la liste. Options : terraformEnvVars, terraformPreChecks.
+  - name: deployments
+    type: object
+
+  - name: ServiceConnection
+    type: string
+
+  - name: AgentPool
+    type: string
+
+  # Préfixe des variable groups : <prefix>-globals et <prefix>-<workload>.
+  - name: variableGroupPrefix
+    type: string
+    default: terraform
+
+  # Bloque l'Apply d'un plan qui supprime ou remplace une ressource (voir tf-plan.yml).
+  # Exposer en paramètre runtime du pipeline appelant pour autoriser ponctuellement un remplacement relu.
+  - name: blockOnDestroy
+    type: boolean
+    default: true
+
+  # Stages préalables obligatoires pour les racines du DAG.
+  - name: dependsOn
+    type: object
+    default: []
+
+stages:
+  - ${{ each deployment in parameters.deployments }}:
+
+    - template: tf-plan.yml
+      parameters:
+        workload: ${{ parameters.workload }}
+        layer: ${{ deployment.layer }}
+        env: ${{ deployment.env }}
+        ServiceConnection: ${{ parameters.ServiceConnection }}
+        AgentPool: ${{ parameters.AgentPool }}
+        layersPath: ${{ parameters.layersPath }}
+        moduleRepositories: ${{ parameters.moduleRepositories }}
+        variableGroupPrefix: ${{ parameters.variableGroupPrefix }}
+        blockOnDestroy: ${{ parameters.blockOnDestroy }}
+        ${{ if eq(deployment.dependsOn, '') }}:
+          dependsOn: ${{ parameters.dependsOn }}
+        ${{ each setting in deployment }}:
+          ${{ if in(setting.key, 'terraformEnvVars', 'terraformPreChecks') }}:
+            ${{ setting.key }}: ${{ setting.value }}
+        # '<layer>@<env>' devient le suffixe de stage <layer>_<env> (tirets interdits par ADO).
+        ${{ if ne(deployment.dependsOn, '') }}:
+          dependsOn:
+            - ${{ each parent in split(replace(deployment.dependsOn, ' ', ''), ',') }}:
+              - Plan_${{ replace(replace(parent, '-', '_'), '@', '_') }}
+              - Apply_${{ replace(replace(parent, '-', '_'), '@', '_') }}
+          # Une condition ne se construit pas par boucle : chaque virgule devient la jonction entre deux tests.
+          # Exemple pour 'a@dev,b@rec' : eq(dependencies.Plan_a_dev.result, 'Succeeded'), eq(dependencies.Plan_b_rec.result, 'Succeeded').
+          condition: >-
+            and(
+              not(canceled()),
+              eq(dependencies.Plan_${{ replace(replace(replace(replace(deployment.dependsOn, ' ', ''), ',', '.result, ''Succeeded''), eq(dependencies.Plan_'), '-', '_'), '@', '_') }}.result, 'Succeeded'),
+              in(dependencies.Apply_${{ replace(replace(replace(replace(deployment.dependsOn, ' ', ''), ',', '.result, ''Succeeded'', ''Skipped''), in(dependencies.Apply_'), '-', '_'), '@', '_') }}.result, 'Succeeded', 'Skipped')
+            )
+
+    - template: tf-apply.yml
+      parameters:
+        workload: ${{ parameters.workload }}
+        layer: ${{ deployment.layer }}
+        env: ${{ deployment.env }}
+        ServiceConnection: ${{ parameters.ServiceConnection }}
+        AgentPool: ${{ parameters.AgentPool }}
+        layersPath: ${{ parameters.layersPath }}
+        moduleRepositories: ${{ parameters.moduleRepositories }}
+        variableGroupPrefix: ${{ parameters.variableGroupPrefix }}
+        ${{ each setting in deployment }}:
+          ${{ if in(setting.key, 'terraformEnvVars', 'terraformPreChecks') }}:
+            ${{ setting.key }}: ${{ setting.value }}
+        dependsOn:
+          - Plan_${{ replace(deployment.layer, '-', '_') }}_${{ deployment.env }}

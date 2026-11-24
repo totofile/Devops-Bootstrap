@@ -1,0 +1,143 @@
+# =============================================================================
+# tf-tools.yml — Installation des outils aux versions de versions.yml.
+#
+# - Binaires officiels vérifiés par checksum SHA-256, sans sudo ni apt.
+# - Caches Cache@2 stockés côté Azure DevOps (pas sur l'agent) : ils survivent
+#   aux agents éphémères (Managed DevOps Pool, Microsoft-hosted).
+# - Une PR lit le cache de main mais n'y écrit pas : la CI doit aussi tourner
+#   sur main pour alimenter les caches.
+# - Checksum vérifié au téléchargement ; un cache restauré n'est pas re-vérifié
+#   (le cache est scopé au pipeline et à la branche).
+# =============================================================================
+
+parameters:
+  # Cache des providers : nécessite le checkout (clé calculée sur les lock files).
+  - name: providerCache
+    type: boolean
+    default: false
+
+  - name: tflint
+    type: boolean
+    default: false
+
+  - name: checkov
+    type: boolean
+    default: false
+
+  - name: gitleaks
+    type: boolean
+    default: false
+
+steps:
+  # Tâche de l'extension « Terraform » (ms-devlabs.custom-terraform-tasks).
+  - task: TerraformInstaller@1
+    displayName: Install Terraform
+    inputs:
+      terraformVersion: $(TerraformVersion)
+
+  # terraform init réutilise les providers de TF_PLUGIN_CACHE_DIR s'ils correspondent au lock file.
+  - ${{ if parameters.providerCache }}:
+    - bash: |
+        mkdir -p "$(Pipeline.Workspace)/.terraform-plugins"
+        echo "##vso[task.setvariable variable=TF_PLUGIN_CACHE_DIR]$(Pipeline.Workspace)/.terraform-plugins"
+      displayName: Prepare Terraform provider cache
+
+    - task: Cache@2
+      displayName: Cache Terraform providers
+      inputs:
+        key: 'terraform-providers | "$(Agent.OS)" | "$(TerraformVersion)" | **/.terraform.lock.hcl'
+        restoreKeys: |
+          terraform-providers | "$(Agent.OS)" | "$(TerraformVersion)"
+          terraform-providers | "$(Agent.OS)"
+        path: $(Pipeline.Workspace)/.terraform-plugins
+
+  - ${{ if parameters.tflint }}:
+    # Binaire mis en cache par version : évite le téléchargement GitHub (limité en débit) à chaque run.
+    - task: Cache@2
+      displayName: Cache TFLint binary
+      inputs:
+        key: 'tflint-bin | "$(Agent.OS)" | "$(TflintVersion)"'
+        path: $(Agent.ToolsDirectory)/tflint/$(TflintVersion)
+        cacheHitVar: TFLINT_CACHE_RESTORED
+
+    - bash: |
+        set -euo pipefail
+        dir="$(Agent.ToolsDirectory)/tflint/${TFLINT_VERSION}"
+        if [[ "${TFLINT_CACHE_RESTORED}" != "true" ]] || ! "$dir/tflint" --version >/dev/null 2>&1; then
+          rm -rf "$dir" && mkdir -p "$dir" && cd "$dir"
+          base="https://github.com/terraform-linters/tflint/releases/download/v${TFLINT_VERSION}"
+          curl -fsSLO "$base/tflint_linux_amd64.zip"
+          curl -fsSLO "$base/checksums.txt"
+          grep ' tflint_linux_amd64.zip$' checksums.txt | sha256sum -c -
+          python3 -m zipfile -e tflint_linux_amd64.zip .
+          chmod +x tflint
+          rm -f tflint_linux_amd64.zip checksums.txt
+        fi
+        # Rend l'outil disponible pour les steps suivantes.
+        echo "##vso[task.prependpath]$dir"
+      displayName: Install TFLint
+      env:
+        TFLINT_VERSION: $(TflintVersion)
+        TFLINT_CACHE_RESTORED: $(TFLINT_CACHE_RESTORED)
+
+    # Plugins TFLint (azurerm...) : clé sur .tflint.hcl, qui porte leurs versions.
+    - bash: |
+        mkdir -p "$(Pipeline.Workspace)/.tflint.d/plugins"
+        echo "##vso[task.setvariable variable=TFLINT_PLUGIN_DIR]$(Pipeline.Workspace)/.tflint.d/plugins"
+      displayName: Prepare TFLint plugin cache
+
+    - task: Cache@2
+      displayName: Cache TFLint plugins
+      inputs:
+        key: 'tflint-plugins | "$(Agent.OS)" | .tflint.hcl'
+        path: $(Pipeline.Workspace)/.tflint.d/plugins
+
+  # Venv dédié : Ubuntu récent refuse pip install sur le Python système (PEP 668). Mis en cache par version.
+  - ${{ if parameters.checkov }}:
+    - task: Cache@2
+      displayName: Cache Checkov
+      inputs:
+        key: 'checkov | "$(Agent.OS)" | "$(CheckovVersion)"'
+        path: $(Agent.ToolsDirectory)/checkov/$(CheckovVersion)
+        cacheHitVar: CHECKOV_CACHE_RESTORED
+
+    - bash: |
+        set -euo pipefail
+        venv="$(Agent.ToolsDirectory)/checkov/${CHECKOV_VERSION}"
+        if [[ "${CHECKOV_CACHE_RESTORED}" != "true" ]] || ! "$venv/bin/checkov" --version >/dev/null 2>&1; then
+          rm -rf "$venv"
+          python3 -m venv "$venv"
+          "$venv/bin/pip" install --quiet --disable-pip-version-check "checkov==${CHECKOV_VERSION}"
+        fi
+        echo "##vso[task.prependpath]$venv/bin"
+      displayName: Install Checkov
+      env:
+        CHECKOV_VERSION: $(CheckovVersion)
+        CHECKOV_CACHE_RESTORED: $(CHECKOV_CACHE_RESTORED)
+
+  - ${{ if parameters.gitleaks }}:
+    - task: Cache@2
+      displayName: Cache gitleaks binary
+      inputs:
+        key: 'gitleaks-bin | "$(Agent.OS)" | "$(GitleaksVersion)"'
+        path: $(Agent.ToolsDirectory)/gitleaks/$(GitleaksVersion)
+        cacheHitVar: GITLEAKS_CACHE_RESTORED
+
+    - bash: |
+        set -euo pipefail
+        dir="$(Agent.ToolsDirectory)/gitleaks/${GITLEAKS_VERSION}"
+        if [[ "${GITLEAKS_CACHE_RESTORED}" != "true" ]] || ! "$dir/gitleaks" version >/dev/null 2>&1; then
+          rm -rf "$dir" && mkdir -p "$dir" && cd "$dir"
+          archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          base="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+          curl -fsSLO "$base/$archive"
+          curl -fsSLO "$base/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+          grep " ${archive}$" "gitleaks_${GITLEAKS_VERSION}_checksums.txt" | sha256sum -c -
+          tar -xzf "$archive" gitleaks
+          rm -f "$archive" "gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+        fi
+        echo "##vso[task.prependpath]$dir"
+      displayName: Install gitleaks
+      env:
+        GITLEAKS_VERSION: $(GitleaksVersion)
+        GITLEAKS_CACHE_RESTORED: $(GITLEAKS_CACHE_RESTORED)

@@ -1,0 +1,13 @@
+# Partagé par pre-commit et CI (scan du code et du plan).
+# Exception globale : ID + raison + référence de revue (PR, ticket, ADR), une par ligne commentée.
+# Exception propre à une ressource : inline dans le code (#checkov:skip=CKV_...: raison), jamais globalisée.
+framework:
+  - terraform
+compact: true
+quiet: true
+download-external-modules: false
+# skip-path:
+#   - bootstrap
+# skip-check:
+#   # CKV_AZURE_XXX - <pourquoi le contrôle ne s'applique pas> (<PR ou ticket>).
+#   - CKV_AZURE_XXX

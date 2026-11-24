@@ -1,0 +1,140 @@
+# =============================================================================
+# tf-apply.yml — Stage Apply_<layer>_<env>
+# S'exécute uniquement si : Plan vert (pas SucceededWithIssues), changements
+# détectés, branche main, hors PR. L'environnement ADO <env> porte les
+# approbations, le branch control main et l'exclusive lock.
+# Applique le plan relu tel quel (artefact du stage Plan), sans le recalculer.
+# =============================================================================
+
+parameters:
+  - name: workload
+    type: string
+
+  - name: layer
+    type: string
+
+  - name: env
+    type: string
+
+  - name: ServiceConnection
+    type: string
+
+  - name: AgentPool
+    type: string
+
+  # Dossier des layers, relatif à la racine du dépôt appelant. Vide : platform/<workload>.
+  - name: layersPath
+    type: string
+    default: ''
+
+  # Alias (resources.repositories) des dépôts Azure Repos qui portent des modules git::ssh.
+  # Non vide : le job référence ces dépôts et terraform init s'y authentifie avec le jeton du job.
+  - name: moduleRepositories
+    type: object
+    default: []
+
+  # Variables du processus terraform apply (ex. TF_VAR_*), distinctes de l'environnement ADO.
+  # Les valeurs éphémères doivent être réinjectées même lors de l'apply d'un plan enregistré.
+  - name: terraformEnvVars
+    type: object
+    default: {}
+
+  # Contrôles du pipeline appelant, après init et avant apply ; chaque étape définit son propre env.
+  - name: terraformPreChecks
+    type: stepList
+    default: []
+
+  # Préfixe des variable groups : <prefix>-globals et <prefix>-<workload>.
+  - name: variableGroupPrefix
+    type: string
+    default: terraform
+
+  - name: dependsOn
+    type: object
+    default: []
+
+stages:
+  - stage: Apply_${{ replace(parameters.layer, '-', '_') }}_${{ parameters.env }}
+    displayName: Apply ${{ parameters.layer }} (${{ parameters.env }})
+    dependsOn: ${{ parameters.dependsOn }}
+    # 1. plan réussi sans warning  2. le plan contient des changements  3. branche main  4. pas une PR.
+    condition: >-
+      and(
+        eq(dependencies.Plan_${{ replace(parameters.layer, '-', '_') }}_${{ parameters.env }}.result, 'Succeeded'),
+        eq(dependencies.Plan_${{ replace(parameters.layer, '-', '_') }}_${{ parameters.env }}.outputs['plan_job.terraformPlan.changesPresent'], 'true'),
+        eq(variables['Build.SourceBranch'], 'refs/heads/main'),
+        ne(variables['Build.Reason'], 'PullRequest')
+      )
+    variables:
+      - group: ${{ parameters.variableGroupPrefix }}-globals
+      - group: ${{ parameters.variableGroupPrefix }}-${{ parameters.workload }}
+      - template: versions.yml
+    jobs:
+      # Job de déploiement : l'environnement ADO déclenche l'approbation avant toute étape.
+      - deployment: apply_job
+        displayName: Terraform apply
+        # Marge pour les ressources longues (ex. VPN Gateway : 30 à 45 min).
+        timeoutInMinutes: 120
+        pool:
+          name: ${{ parameters.AgentPool }}
+        environment: ${{ parameters.env }}
+        ${{ if ne(length(parameters.moduleRepositories), 0) }}:
+          uses:
+            repositories: ${{ parameters.moduleRepositories }}
+        variables:
+          tfWorkingDir: $(Pipeline.Workspace)/tfplan/${{ coalesce(parameters.layersPath, format('platform/{0}', parameters.workload)) }}/${{ parameters.layer }}
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                # Pas de téléchargement automatique de tous les artefacts : seul celui du layer est utile.
+                - download: none
+
+                # Pas de checkout : on applique le code tel qu'il a été planné, depuis l'artefact.
+                - task: DownloadPipelineArtifact@2
+                  displayName: Download tfplan-${{ parameters.workload }}-${{ parameters.layer }}-${{ parameters.env }}
+                  inputs:
+                    source: current
+                    artifact: tfplan-${{ parameters.workload }}-${{ parameters.layer }}-${{ parameters.env }}
+                    targetPath: $(Pipeline.Workspace)/tfplan
+
+                - template: tf-tools.yml
+
+                - ${{ if ne(length(parameters.moduleRepositories), 0) }}:
+                  - template: tf-git-modules.yml
+
+                # Même backend et même clé de state que le stage Plan.
+                - task: TerraformTask@5
+                  displayName: terraform init
+                  inputs:
+                    provider: azurerm
+                    command: init
+                    workingDirectory: $(tfWorkingDir)
+                    commandOptions: -input=false -lockfile=readonly
+                    backendServiceArm: ${{ parameters.ServiceConnection }}
+                    backendAzureRmUseEntraIdForAuthentication: true
+                    backendAzureRmOverrideSubscriptionID: $(BackendSubscriptionId)
+                    backendAzureRmResourceGroupName: $(BackendRGName)
+                    backendAzureRmStorageAccountName: $(BackendStorageAccountName)
+                    backendAzureRmContainerName: $(BackendContainerName)
+                    backendAzureRmKey: ${{ parameters.layer }}-${{ parameters.env }}.tfstate
+                  ${{ if ne(length(parameters.moduleRepositories), 0) }}:
+                    env:
+                      GIT_CONFIG_COUNT: '2'
+                      GIT_CONFIG_KEY_0: url.$(TfGitHttpsPrefix).insteadOf
+                      GIT_CONFIG_VALUE_0: $(TfGitSshPrefix)
+                      GIT_CONFIG_KEY_1: http.$(TfGitHttpsPrefix).extraheader
+                      GIT_CONFIG_VALUE_1: 'AUTHORIZATION: bearer $(System.AccessToken)'
+
+                - ${{ parameters.terraformPreChecks }}
+
+                # Applique le fichier tf.plan : échoue si le state a changé depuis le plan (plan périmé).
+                - task: TerraformTask@5
+                  displayName: terraform apply
+                  inputs:
+                    provider: azurerm
+                    command: apply
+                    workingDirectory: $(tfWorkingDir)
+                    environmentServiceNameAzureRM: ${{ parameters.ServiceConnection }}
+                    commandOptions: -input=false -lock-timeout=10m tf.plan
+                  env: ${{ parameters.terraformEnvVars }}

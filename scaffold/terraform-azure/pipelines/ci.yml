@@ -1,0 +1,28 @@
+# =============================================================================
+# CI Terraform — build validation obligatoire sur toutes les PR vers main
+# (Project settings > Repos > Policies > main > Build validation).
+# Contrôles statiques, sans accès Azure ni backend : une PR non conforme est
+# bloquée avant tout plan. Mêmes règles que pre-commit en local.
+# =============================================================================
+
+# Push sur main : garde main vert et alimente les caches (une PR lit le cache de main, sans pouvoir l'écrire).
+trigger:
+  branches:
+    include:
+      - main
+
+# PR (Azure Repos) : déclenchées par la build validation de la branch policy, pas par un trigger YAML.
+
+pool:
+  name: __AGENT_POOL__
+
+variables:
+  - template: templates/terraform/versions.yml
+
+steps:
+  - template: templates/terraform/tf-ci.yml
+    parameters:
+      terraformPaths: [platform, modules]
+      # Modules partagés sans lock file : lockfileReadonly s'applique aussi à modules/,
+      # sans effet tant qu'ils ne déclarent aucun provider.
+      lockfileReadonly: true

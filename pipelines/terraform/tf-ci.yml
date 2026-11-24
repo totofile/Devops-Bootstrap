@@ -1,0 +1,167 @@
+# =============================================================================
+# tf-ci.yml — Contrôles statiques Terraform pour la build validation des PR.
+# Sans accès Azure ni backend. Mêmes règles que pre-commit en local : la CI
+# reste l'autorité finale (les hooks locaux peuvent être contournés).
+# Le dépôt appelant porte ses propres .tflint.hcl et .checkov.yaml à la racine.
+#
+# Ordre : versions → fmt → validate → tests → tflint → checkov → gitleaks.
+# Les contrôles les plus rapides et les plus fréquents en échec passent d'abord.
+# =============================================================================
+
+parameters:
+  # Dossiers (relatifs à la racine) où chercher les modules à valider.
+  - name: terraformPaths
+    type: object
+    default: [platform, modules]
+
+  # true pour des root modules (lock file commité) ; false pour des modules partagés sans lock file.
+  - name: lockfileReadonly
+    type: boolean
+    default: true
+
+  # Découverte automatique : tout dossier de terraformPaths contenant tests/*.tftest.hcl
+  # ou *.tftest.hcl est testé. Les tests versionnés doivent utiliser mock_provider
+  # (aucune ressource réelle, aucun accès Azure).
+  - name: testsAutoDiscover
+    type: boolean
+    default: true
+
+  # Tests explicites supplémentaires : liste de { path, varFile } (varFile optionnel).
+  - name: tests
+    type: object
+    default: []
+
+  # Cache des providers indexé sur les lock files : à désactiver s'il n'y en a aucun.
+  - name: providerCache
+    type: boolean
+    default: true
+
+  # Le job appelant doit déclarer « uses: repositories » pour ces dépôts (voir tf-git-modules.yml).
+  - name: gitModules
+    type: boolean
+    default: false
+
+  # Vérifie l'alignement versions.yml ↔ .pre-commit-config.yaml si le script existe dans le dépôt.
+  - name: checkToolVersions
+    type: boolean
+    default: true
+
+steps:
+  - checkout: self
+    fetchDepth: 1
+
+  - template: tf-tools.yml
+    parameters:
+      providerCache: ${{ parameters.providerCache }}
+      tflint: true
+      checkov: true
+      gitleaks: true
+
+  - ${{ if parameters.gitModules }}:
+    - template: tf-git-modules.yml
+
+  - ${{ if parameters.checkToolVersions }}:
+    - bash: |
+        set -euo pipefail
+        if [[ -f scripts/check-tool-versions.sh ]]; then
+          bash scripts/check-tool-versions.sh
+        else
+          echo "scripts/check-tool-versions.sh absent : contrôle ignoré."
+        fi
+      displayName: Tool versions aligned (CI ↔ pre-commit)
+
+  # Corriger en local avec terraform fmt -recursive (ou pre-commit run -a).
+  - bash: terraform fmt -check -recursive -diff
+    displayName: terraform fmt -check
+
+  # Chaque dossier contenant des .tf : init sans backend puis validate.
+  # Les dossiers tests/ (fichiers .tftest.hcl uniquement) ne sont pas des modules.
+  - bash: |
+      set -uo pipefail
+      lock_args=()
+      [[ "${LOCKFILE_READONLY}" == "True" ]] && lock_args=(-lockfile=readonly)
+      failed=()
+      found=0
+      for root in ${TERRAFORM_PATHS}; do
+        [[ -d "$root" ]] || continue
+        while IFS= read -r dir; do
+          found=1
+          echo "##[group]$dir"
+          if terraform -chdir="$dir" init -backend=false -input=false "${lock_args[@]}" -no-color >/dev/null \
+            && terraform -chdir="$dir" validate -no-color; then
+            :
+          else
+            failed+=("$dir")
+          fi
+          echo "##[endgroup]"
+        done < <(find "$root" -name '*.tf' -not -path '*/.terraform/*' -printf '%h\n' | sort -u)
+      done
+      (( found )) || { echo "Aucun module Terraform."; exit 0; }
+      if (( ${#failed[@]} )); then
+        printf '##vso[task.logissue type=error]terraform validate en échec : %s\n' "${failed[@]}"
+        exit 1
+      fi
+    displayName: terraform validate
+    env:
+      TERRAFORM_PATHS: ${{ join(' ', parameters.terraformPaths) }}
+      LOCKFILE_READONLY: ${{ parameters.lockfileReadonly }}
+      ${{ if parameters.gitModules }}:
+        GIT_CONFIG_COUNT: '2'
+        GIT_CONFIG_KEY_0: url.$(TfGitHttpsPrefix).insteadOf
+        GIT_CONFIG_VALUE_0: $(TfGitSshPrefix)
+        GIT_CONFIG_KEY_1: http.$(TfGitHttpsPrefix).extraheader
+        GIT_CONFIG_VALUE_1: 'AUTHORIZATION: bearer $(System.AccessToken)'
+
+  # Les tests réutilisent le .terraform initialisé par l'étape validate.
+  - ${{ if parameters.testsAutoDiscover }}:
+    - bash: |
+        set -uo pipefail
+        mapfile -t dirs < <(
+          for root in ${TERRAFORM_PATHS}; do
+            [[ -d "$root" ]] || continue
+            find "$root" -name '*.tftest.hcl' -not -path '*/.terraform/*' -printf '%h\n'
+          done | sed -E 's#/tests$##' | sort -u
+        )
+        (( ${#dirs[@]} )) || { echo "Aucun test Terraform."; exit 0; }
+        failed=()
+        for dir in "${dirs[@]}"; do
+          echo "##[group]terraform test $dir"
+          terraform -chdir="$dir" test -no-color || failed+=("$dir")
+          echo "##[endgroup]"
+        done
+        if (( ${#failed[@]} )); then
+          printf '##vso[task.logissue type=error]terraform test en échec : %s\n' "${failed[@]}"
+          exit 1
+        fi
+      displayName: terraform test (auto-discovered)
+      env:
+        TERRAFORM_PATHS: ${{ join(' ', parameters.terraformPaths) }}
+
+  - ${{ each test in parameters.tests }}:
+    - ${{ if test.varFile }}:
+      - bash: terraform -chdir="${{ test.path }}" test -var-file="${{ test.varFile }}" -no-color
+        displayName: terraform test (${{ test.path }})
+    - ${{ else }}:
+      - bash: terraform -chdir="${{ test.path }}" test -no-color
+        displayName: terraform test (${{ test.path }})
+
+  - bash: |
+      set -euo pipefail
+      tflint --init --config="$(Build.SourcesDirectory)/.tflint.hcl"
+      tflint --recursive --config="$(Build.SourcesDirectory)/.tflint.hcl" --format=compact
+    # Plugins restaurés depuis le cache (tf-tools.yml) : tflint --init ne télécharge qu'en cas de miss.
+    displayName: tflint
+
+  # Exceptions globales dans .checkov.yaml ; exceptions de ressource inline, toutes justifiées.
+  - bash: checkov --directory . --config-file .checkov.yaml
+    displayName: checkov (code)
+    ${{ if parameters.gitModules }}:
+      env:
+        GIT_CONFIG_COUNT: '2'
+        GIT_CONFIG_KEY_0: url.$(TfGitHttpsPrefix).insteadOf
+        GIT_CONFIG_VALUE_0: $(TfGitSshPrefix)
+        GIT_CONFIG_KEY_1: http.$(TfGitHttpsPrefix).extraheader
+        GIT_CONFIG_VALUE_1: 'AUTHORIZATION: bearer $(System.AccessToken)'
+
+  - bash: gitleaks dir . --redact --no-banner
+    displayName: gitleaks (secrets)

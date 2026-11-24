@@ -1,0 +1,37 @@
+# Terraform local
+**/.terraform/*
+.terraform.tfstate.lock.info
+crash.log
+crash.*.log
+
+# States : toujours dans le backend distant
+*.tfstate
+*.tfstate.*
+
+# Plans (artefacts de pipeline uniquement : ils peuvent contenir des valeurs sensibles)
+*.tfplan
+tf.plan
+tfplan.json
+plan-summary.md
+
+# Valeurs locales ou secrètes. Les tfvars/<env>.tfvars versionnés ne contiennent AUCUN secret.
+*.auto.tfvars
+*.auto.tfvars.json
+*.local.tfvars
+*secret*.tfvars
+.env
+.env.*
+
+# Overrides locaux
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# CLI / éditeurs
+.terraformrc
+terraform.rc
+.vscode/
+.idea/
+*.swp
+.DS_Store

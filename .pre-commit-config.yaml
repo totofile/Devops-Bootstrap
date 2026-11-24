@@ -1,0 +1,93 @@
+# Hooks de CE dépôt (Devops-Bootstrap). Le scaffold porte sa propre configuration :
+# scaffold/terraform-azure/.pre-commit-config.yaml (celle copiée dans les projets).
+default_install_hook_types: [pre-commit, commit-msg, pre-push]
+default_stages: [pre-commit]
+minimum_pre_commit_version: "4.0.0"
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: mixed-line-ending
+        args: [--fix=lf]
+      - id: check-yaml
+      - id: check-json
+      - id: check-merge-conflict
+      - id: check-case-conflict
+      - id: check-executables-have-shebangs
+      - id: check-shebang-scripts-are-executable
+      - id: check-added-large-files
+        args: [--maxkb=1024]
+      - id: detect-private-key
+      - id: no-commit-to-branch
+        args: [--branch, main]
+
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.1
+    hooks:
+      - id: gitleaks
+
+  # Code Terraform du scaffold, avec les configurations TFLint/Checkov du scaffold.
+  - repo: https://github.com/antonbabenko/pre-commit-terraform
+    rev: v1.109.1
+    hooks:
+      - id: terraform_fmt
+        args:
+          - --hook-config=--tool-version=1.16.4
+      - id: terraform_validate
+        args:
+          - --hook-config=--tool-version=1.16.4
+          - --hook-config=--retry-once-with-cleanup=true
+          - --tf-init-args=-backend=false
+      - id: terraform_providers_lock
+        exclude: ^scaffold/terraform-azure/modules/
+        args:
+          - --hook-config=--mode=check-lockfile-is-cross-platform
+          - --args=-platform=linux_amd64
+          - --args=-platform=darwin_amd64
+          - --args=-platform=darwin_arm64
+          - --args=-platform=windows_amd64
+      - id: terraform_tflint
+        args:
+          - --hook-config=--tool-version=0.64.0
+          - --args=--config=__GIT_WORKING_DIR__/scaffold/terraform-azure/.tflint.hcl
+      - id: terraform_checkov
+        args:
+          - --args=--config-file=__GIT_WORKING_DIR__/scaffold/terraform-azure/.checkov.yaml
+
+  - repo: https://github.com/shellcheck-py/shellcheck-py
+    rev: v0.11.0.1
+    hooks:
+      - id: shellcheck
+
+  - repo: local
+    hooks:
+      # Les deux configurations pre-commit (racine et scaffold) suivent pipelines/terraform/versions.yml.
+      - id: tool-versions
+        name: Tool versions aligned (pre-commit <-> pipelines)
+        language: system
+        entry: >-
+          bash -c 'set -e; s=scaffold/terraform-azure/scripts/check-tool-versions.sh;
+          bash "$s" pipelines/terraform/versions.yml .pre-commit-config.yaml;
+          bash "$s" pipelines/terraform/versions.yml scaffold/terraform-azure/.pre-commit-config.yaml'
+        files: (^|/)(\.pre-commit-config\.yaml|versions\.yml)$
+        pass_filenames: false
+
+      - id: conventional-commit
+        name: Commit message follows Conventional Commits
+        language: pygrep
+        entry: '\A((feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-z0-9-]+\))?!?: \S|Merge |Revert ")'
+        args: [--multiline, --negate]
+        stages: [commit-msg]
+
+      - id: branch-name
+        name: Branch name is feature|bugfix|hotfix/<description>
+        language: system
+        entry: >-
+          bash -c '[[ "$(git rev-parse --abbrev-ref HEAD)" =~ ^(feature|bugfix|hotfix)/[a-z0-9]+(-[a-z0-9]+)*$ ]]
+          || { echo "Branche invalide, attendu feature|bugfix|hotfix/<description> en minuscules et tirets"; exit 1; }'
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]

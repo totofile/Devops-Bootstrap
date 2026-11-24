@@ -1,0 +1,99 @@
+# Hooks locaux : retour rapide avant commit/push. La CI (pipelines/ci.yml) reste l'autorité finale.
+# Versions alignées avec pipelines/templates/terraform/versions.yml (contrôlé par le hook tool-versions).
+#
+#   pip install pre-commit && pre-commit install --install-hooks && pre-commit run -a
+default_install_hook_types: [pre-commit, commit-msg, pre-push]
+default_stages: [pre-commit]
+minimum_pre_commit_version: "4.0.0"
+
+repos:
+  # Hygiène fichiers et Git.
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: mixed-line-ending
+        args: [--fix=lf]
+      - id: check-yaml
+      - id: check-json
+      - id: check-merge-conflict
+      - id: check-case-conflict
+      - id: check-executables-have-shebangs
+      - id: check-shebang-scripts-are-executable
+      - id: check-added-large-files
+        args: [--maxkb=1024]
+      - id: detect-private-key
+      - id: no-commit-to-branch
+        args: [--branch, main]
+
+  # Détection de secrets (mêmes règles qu'en CI).
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.1
+    hooks:
+      - id: gitleaks
+
+  # Terraform : format, validation, lock file multi-plateforme, lint, conformité.
+  - repo: https://github.com/antonbabenko/pre-commit-terraform
+    rev: v1.109.1
+    hooks:
+      - id: terraform_fmt
+        args:
+          - --hook-config=--tool-version=1.16.4
+      - id: terraform_validate
+        args:
+          - --hook-config=--tool-version=1.16.4
+          - --hook-config=--retry-once-with-cleanup=true
+          - --tf-init-args=-backend=false
+      - id: terraform_providers_lock
+        # Les modules partagés ne portent pas de lock file : seul le root module appelant épingle les providers.
+        exclude: ^modules/
+        args:
+          # Compte seulement les checksums h1: par plateforme, sans vérifier leur validité.
+          # Générer avec la même liste : terraform providers lock -platform=... (make lock).
+          - --hook-config=--mode=check-lockfile-is-cross-platform
+          - --args=-platform=linux_amd64
+          - --args=-platform=darwin_amd64
+          - --args=-platform=darwin_arm64
+          - --args=-platform=windows_amd64
+      - id: terraform_tflint
+        args:
+          - --hook-config=--tool-version=0.64.0
+          - --args=--config=__GIT_WORKING_DIR__/.tflint.hcl
+      - id: terraform_checkov
+        args:
+          - --args=--config-file=__GIT_WORKING_DIR__/.checkov.yaml
+
+  # Scripts shell (scripts/, hooks).
+  - repo: https://github.com/shellcheck-py/shellcheck-py
+    rev: v0.11.0.1
+    hooks:
+      - id: shellcheck
+
+  # Conventions d'équipe.
+  - repo: local
+    hooks:
+      - id: tool-versions
+        name: Tool versions aligned (pre-commit <-> pipelines)
+        language: script
+        entry: scripts/check-tool-versions.sh
+        files: ^(\.pre-commit-config\.yaml|pipelines/templates/terraform/versions\.yml)$
+        pass_filenames: false
+
+      # Header type(scope)!: description ; commits Merge/Revert générés par Git tolérés.
+      - id: conventional-commit
+        name: Commit message follows Conventional Commits
+        language: pygrep
+        entry: '\A((feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-z0-9-]+\))?!?: \S|Merge |Revert ")'
+        args: [--multiline, --negate]
+        stages: [commit-msg]
+
+      - id: branch-name
+        name: Branch name is feature|bugfix|hotfix/<description>
+        language: system
+        entry: >-
+          bash -c '[[ "$(git rev-parse --abbrev-ref HEAD)" =~ ^(feature|bugfix|hotfix)/[a-z0-9]+(-[a-z0-9]+)*$ ]]
+          || { echo "Branche invalide, attendu feature|bugfix|hotfix/<description> en minuscules et tirets"; exit 1; }'
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]

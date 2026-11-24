@@ -1,0 +1,70 @@
+# =============================================================================
+# tf-register-providers.yml — Stage RegisterProviders : enregistre les resource
+# providers Azure manquants avant les plans. Aucun state Terraform, aucun
+# désenregistrement. main uniquement, hors PR, après approbation de l'environnement.
+# À brancher en amont des racines via tf-map-stages.yml (dependsOn: [RegisterProviders]).
+# =============================================================================
+parameters:
+  - name: subscriptions
+    type: object
+  # Namespaces à garantir « Registered ». Adapter à la plateforme déployée.
+  - name: providers
+    type: object
+    default:
+      - Microsoft.Network
+      - Microsoft.Storage
+      - Microsoft.KeyVault
+      - Microsoft.OperationalInsights
+      - Microsoft.Insights
+      - Microsoft.Compute
+      - Microsoft.ManagedIdentity
+  - name: environment
+    type: string
+  - name: ServiceConnection
+    type: string
+  - name: AgentPool
+    type: string
+
+stages:
+  - stage: RegisterProviders
+    displayName: Verify and register Azure resource providers
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'), ne(variables['Build.Reason'], 'PullRequest'))
+    jobs:
+      - deployment: register_providers
+        timeoutInMinutes: 60
+        pool:
+          name: ${{ parameters.AgentPool }}
+        environment: ${{ parameters.environment }}
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - download: none
+                - task: AzureCLI@2
+                  displayName: Register missing providers and confirm state
+                  inputs:
+                    azureSubscription: ${{ parameters.ServiceConnection }}
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      set -euo pipefail
+                      read -r -a providers <<< "$PROVIDERS"
+                      for sub in $SUBSCRIPTIONS; do
+                        echo "== Subscription: $sub"
+                        for provider in "${providers[@]}"; do
+                          state="$(az provider show --namespace "$provider" --subscription "$sub" --query registrationState -o tsv --only-show-errors)"
+                          echo "$provider: $state"
+                          if [[ "$state" != "Registered" ]]; then
+                            az provider register --namespace "$provider" --subscription "$sub" --wait --only-show-errors
+                          fi
+                          state="$(az provider show --namespace "$provider" --subscription "$sub" --query registrationState -o tsv --only-show-errors)"
+                          if [[ "$state" != "Registered" ]]; then
+                            echo "##vso[task.logissue type=error]$provider in $sub: expected Registered, got '$state'."
+                            exit 1
+                          fi
+                          echo "$provider: Registered"
+                        done
+                      done
+                  env:
+                    SUBSCRIPTIONS: ${{ join(' ', parameters.subscriptions) }}
+                    PROVIDERS: ${{ join(' ', parameters.providers) }}

@@ -1,0 +1,228 @@
+# =============================================================================
+# tf-plan.yml — Stage Plan_<layer>_<env>
+# init → plan → checkov (plan) → artefact. Les contrôles statiques (fmt, validate,
+# tflint, checkov sur le code) sont portés par la CI (tf-ci.yml).
+# =============================================================================
+
+parameters:
+  - name: workload
+    type: string
+
+  - name: layer
+    type: string
+
+  - name: env
+    type: string
+
+  - name: ServiceConnection
+    type: string
+
+  - name: AgentPool
+    type: string
+
+  # Dossier des layers, relatif à la racine du dépôt appelant. Vide : platform/<workload>.
+  - name: layersPath
+    type: string
+    default: ''
+
+  # Alias (resources.repositories) des dépôts Azure Repos qui portent des modules git::ssh.
+  # Non vide : le job référence ces dépôts et terraform init s'y authentifie avec le jeton du job.
+  - name: moduleRepositories
+    type: object
+    default: []
+
+  # Variables du processus terraform plan (ex. TF_VAR_*), pas l'environnement de déploiement.
+  # Ne transmettre que des références aux variables ADO pour les valeurs secrètes.
+  - name: terraformEnvVars
+    type: object
+    default: {}
+
+  # Contrôles du pipeline appelant, après init et avant plan ; chaque étape définit son propre env.
+  - name: terraformPreChecks
+    type: stepList
+    default: []
+
+  # Préfixe des variable groups : <prefix>-globals et <prefix>-<workload>.
+  - name: variableGroupPrefix
+    type: string
+    default: terraform
+
+  # true : hors PR, un plan qui supprime ou remplace une ressource termine en SucceededWithIssues,
+  # ce qui bloque l'Apply (condition « Succeeded ») et les layers enfants.
+  # false (ou en PR) : simple avertissement dans le résumé du run.
+  - name: blockOnDestroy
+    type: boolean
+    default: false
+
+  - name: dependsOn
+    type: object
+    default: []
+
+  - name: condition
+    type: string
+    default: succeeded()
+
+stages:
+  # ADO interdit les tirets dans un nom de stage : hub-network devient Plan_hub_network_prod.
+  - stage: Plan_${{ replace(parameters.layer, '-', '_') }}_${{ parameters.env }}
+    displayName: Plan ${{ parameters.layer }} (${{ parameters.env }})
+    dependsOn: ${{ parameters.dependsOn }}
+    condition: ${{ parameters.condition }}
+    # Valeurs du backend (Library ADO) : communes, puis propres au workload ; versions des outils.
+    variables:
+      - group: ${{ parameters.variableGroupPrefix }}-globals
+      - group: ${{ parameters.variableGroupPrefix }}-${{ parameters.workload }}
+      - template: versions.yml
+    jobs:
+      - job: plan_job
+        displayName: Terraform plan
+        timeoutInMinutes: 60
+        pool:
+          name: ${{ parameters.AgentPool }}
+        ${{ if ne(length(parameters.moduleRepositories), 0) }}:
+          uses:
+            repositories: ${{ parameters.moduleRepositories }}
+        variables:
+          # Un layer = un dossier <layersPath>/<layer> = un state.
+          tfLayerPath: ${{ coalesce(parameters.layersPath, format('platform/{0}', parameters.workload)) }}/${{ parameters.layer }}
+          tfWorkingDir: $(Build.SourcesDirectory)/$(tfLayerPath)
+          checkovConfig: $(Build.SourcesDirectory)/.checkov.yaml
+        steps:
+          - checkout: self
+            fetchDepth: 1
+
+          - template: tf-tools.yml
+            parameters:
+              providerCache: true
+              checkov: true
+
+          - ${{ if ne(length(parameters.moduleRepositories), 0) }}:
+            - template: tf-git-modules.yml
+
+          # Backend azurerm : authentification Entra ID (pas de clé de stockage), un fichier de state par layer et environnement.
+          # -lockfile=readonly : les versions de providers doivent venir du .terraform.lock.hcl commité.
+          - task: TerraformTask@5
+            displayName: terraform init
+            inputs:
+              provider: azurerm
+              command: init
+              workingDirectory: $(tfWorkingDir)
+              commandOptions: -input=false -lockfile=readonly
+              backendServiceArm: ${{ parameters.ServiceConnection }}
+              backendAzureRmUseEntraIdForAuthentication: true
+              backendAzureRmOverrideSubscriptionID: $(BackendSubscriptionId)
+              backendAzureRmResourceGroupName: $(BackendRGName)
+              backendAzureRmStorageAccountName: $(BackendStorageAccountName)
+              backendAzureRmContainerName: $(BackendContainerName)
+              backendAzureRmKey: ${{ parameters.layer }}-${{ parameters.env }}.tfstate
+            ${{ if ne(length(parameters.moduleRepositories), 0) }}:
+              env:
+                GIT_CONFIG_COUNT: '2'
+                GIT_CONFIG_KEY_0: url.$(TfGitHttpsPrefix).insteadOf
+                GIT_CONFIG_VALUE_0: $(TfGitSshPrefix)
+                GIT_CONFIG_KEY_1: http.$(TfGitHttpsPrefix).extraheader
+                GIT_CONFIG_VALUE_1: 'AUTHORIZATION: bearer $(System.AccessToken)'
+
+          - ${{ parameters.terraformPreChecks }}
+
+          # La tâche ajoute -detailed-exitcode et publie la variable de sortie changesPresent lue par le stage Apply.
+          - task: TerraformTask@5
+            name: terraformPlan
+            displayName: terraform plan
+            inputs:
+              provider: azurerm
+              command: plan
+              workingDirectory: $(tfWorkingDir)
+              environmentServiceNameAzureRM: ${{ parameters.ServiceConnection }}
+              commandOptions: >-
+                -input=false -lock-timeout=10m
+                -var-file=tfvars/${{ parameters.env }}.tfvars -out=tf.plan
+              # Affiche le plan dans l'onglet « Terraform Plan » du run pour la revue.
+              publishPlan: ${{ parameters.layer }}-${{ parameters.env }}
+            env: ${{ parameters.terraformEnvVars }}
+
+          # Version JSON du plan, utilisée par checkov et conservée comme trace d'audit.
+          - bash: terraform show -json tf.plan > tfplan.json
+            displayName: terraform show -json
+            workingDirectory: $(tfWorkingDir)
+
+          # Résumé lisible dans l'onglet « Extensions » du run + alerte sur suppressions/remplacements.
+          - bash: |
+              set -euo pipefail
+              python3 - "${BLOCK_ON_DESTROY}" <<'PY'
+              import json, os, sys
+              # En PR : avertissement seul, pour ne pas bloquer le plan des layers enfants.
+              block = sys.argv[1] == "True" and os.environ.get("BUILD_REASON") != "PullRequest"
+              plan = json.load(open("tfplan.json"))
+              counts = {"create": 0, "update": 0, "delete": 0, "replace": 0}
+              destructive = []
+              for rc in plan.get("resource_changes", []):
+                  actions = rc["change"]["actions"]
+                  if actions in (["no-op"], ["read"]):
+                      continue
+                  if "delete" in actions and "create" in actions:
+                      counts["replace"] += 1; destructive.append(("replace", rc["address"]))
+                  elif "delete" in actions:
+                      counts["delete"] += 1; destructive.append(("delete", rc["address"]))
+                  elif "create" in actions:
+                      counts["create"] += 1
+                  elif "update" in actions:
+                      counts["update"] += 1
+              lines = [f"# Terraform plan — {os.environ['LAYER']} ({os.environ['ENV']})", "",
+                       "| create | update | replace | delete |", "|---|---|---|---|",
+                       f"| {counts['create']} | {counts['update']} | {counts['replace']} | {counts['delete']} |", ""]
+              if destructive:
+                  lines += ["## Destructive changes", ""] + [f"- `{a}` {addr}" for a, addr in destructive]
+              open("plan-summary.md", "w").write("\n".join(lines) + "\n")
+              for a, addr in destructive:
+                  print(f"##vso[task.logissue type=warning]{a}: {addr}")
+              if destructive and block:
+                  print("##vso[task.logissue type=warning]Suppression ou remplacement détecté : Apply bloqué. Relire le plan puis relancer le run avec le paramètre allowDestroy=true.")
+                  print("##vso[task.complete result=SucceededWithIssues;]")
+              PY
+              echo "##vso[task.uploadsummary]$(tfWorkingDir)/plan-summary.md"
+            displayName: Plan summary (destructive changes)
+            workingDirectory: $(tfWorkingDir)
+            env:
+              BLOCK_ON_DESTROY: ${{ parameters.blockOnDestroy }}
+              LAYER: ${{ parameters.layer }}
+              ENV: ${{ parameters.env }}
+
+          # Second scan sur les valeurs réelles du plan (détecte ce que l'analyse du code ne voit pas).
+          - bash: checkov --file tfplan.json --framework terraform_plan --repo-root-for-plan-enrichment . --config-file "$(checkovConfig)"
+            displayName: checkov (plan)
+            workingDirectory: $(tfWorkingDir)
+            ${{ if ne(length(parameters.moduleRepositories), 0) }}:
+              env:
+                GIT_CONFIG_COUNT: '2'
+                GIT_CONFIG_KEY_0: url.$(TfGitHttpsPrefix).insteadOf
+                GIT_CONFIG_VALUE_0: $(TfGitSshPrefix)
+                GIT_CONFIG_KEY_1: http.$(TfGitHttpsPrefix).extraheader
+                GIT_CONFIG_VALUE_1: 'AUTHORIZATION: bearer $(System.AccessToken)'
+
+          # Code + lock file + plan : tout ce dont l'Apply a besoin pour appliquer exactement le plan relu.
+          # Arborescence du dépôt conservée : les chemins relatifs vers modules/ restent valides dans l'Apply.
+          # Les modules git sont retéléchargés par le terraform init de l'Apply, à la même ref.
+          - task: CopyFiles@2
+            displayName: Stage plan artifact
+            inputs:
+              SourceFolder: $(Build.SourcesDirectory)
+              Contents: |
+                $(tfLayerPath)/**/*.tf
+                $(tfLayerPath)/**/*.tftpl
+                $(tfLayerPath)/tfvars/**
+                $(tfLayerPath)/definitions/**
+                $(tfLayerPath)/.terraform.lock.hcl
+                $(tfLayerPath)/tf.plan
+                $(tfLayerPath)/tfplan.json
+                modules/**/*.tf
+                modules/**/*.tftpl
+                !**/.terraform/**
+              TargetFolder: $(Build.ArtifactStagingDirectory)/tfplan
+
+          - task: PublishPipelineArtifact@1
+            displayName: Publish tfplan-${{ parameters.workload }}-${{ parameters.layer }}-${{ parameters.env }}
+            inputs:
+              targetPath: $(Build.ArtifactStagingDirectory)/tfplan
+              artifact: tfplan-${{ parameters.workload }}-${{ parameters.layer }}-${{ parameters.env }}
+              publishLocation: pipeline

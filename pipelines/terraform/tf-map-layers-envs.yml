@@ -1,0 +1,100 @@
+# =============================================================================
+# tf-map-layers-envs.yml — Orchestrateur : un stage Plan et un stage Apply par
+# layer et par environnement. Aucun destroy dans ce dépôt.
+#
+# Chaîne par layer : Plan_<layer>_<env> → Apply_<layer>_<env> → Plan du layer enfant.
+# En PR, les Apply sont ignorés : le Plan enfant tourne quand même si le Plan
+# parent est vert.
+#
+# Variable groups liés par les templates : <prefix>-globals (BackendSubscriptionId,
+# BackendRGName, BackendStorageAccountName) et <prefix>-<workload> (BackendContainerName).
+# =============================================================================
+
+parameters:
+  # Suffixe du variable group <prefix>-<workload> et, par défaut, dossier platform/<workload>.
+  - name: workload
+    type: string
+
+  # Dossier des layers relatif à la racine du dépôt appelant. Vide : platform/<workload>.
+  - name: layersPath
+    type: string
+    default: ''
+
+  # Alias des dépôts de modules git (voir tf-git-modules.yml).
+  - name: moduleRepositories
+    type: object
+    default: []
+
+  - name: envs
+    type: object
+
+  # Liste de { name, dependsOnLayer } ; dependsOnLayer = '' pour un layer racine.
+  # Options par layer : terraformEnvVars (env des tâches plan/apply), terraformPreChecks (contrôles avant ces tâches).
+  # Seuls les paramètres fournis sont transmis ; les templates gardent leurs valeurs vides par défaut.
+  - name: layers
+    type: object
+
+  - name: ServiceConnection
+    type: string
+
+  - name: AgentPool
+    type: string
+
+  # Préfixe des variable groups : <prefix>-globals et <prefix>-<workload>.
+  - name: variableGroupPrefix
+    type: string
+    default: terraform
+
+  # Bloque l'Apply d'un plan qui supprime ou remplace une ressource (voir tf-plan.yml).
+  # Exposer en paramètre runtime du pipeline appelant pour autoriser ponctuellement un remplacement relu.
+  - name: blockOnDestroy
+    type: boolean
+    default: true
+
+stages:
+  - ${{ each env in parameters.envs }}:
+    - ${{ each layer in parameters.layers }}:
+
+      # Le Plan d'un layer enfant attend le Plan et l'Apply de son parent.
+      - template: tf-plan.yml
+        parameters:
+          workload: ${{ parameters.workload }}
+          layer: ${{ layer.name }}
+          env: ${{ env }}
+          ServiceConnection: ${{ parameters.ServiceConnection }}
+          AgentPool: ${{ parameters.AgentPool }}
+          layersPath: ${{ parameters.layersPath }}
+          moduleRepositories: ${{ parameters.moduleRepositories }}
+          variableGroupPrefix: ${{ parameters.variableGroupPrefix }}
+          blockOnDestroy: ${{ parameters.blockOnDestroy }}
+          ${{ each setting in layer }}:
+            ${{ if in(setting.key, 'terraformEnvVars', 'terraformPreChecks') }}:
+              ${{ setting.key }}: ${{ setting.value }}
+          dependsOn:
+            - ${{ if ne(layer.dependsOnLayer, '') }}:
+              - Plan_${{ replace(layer.dependsOnLayer, '-', '_') }}_${{ env }}
+              - Apply_${{ replace(layer.dependsOnLayer, '-', '_') }}_${{ env }}
+          # Apply parent « Skipped » accepté : en PR ou sans changement, les layers enfants sont quand même planifiés.
+          ${{ if ne(layer.dependsOnLayer, '') }}:
+            condition: >-
+              and(
+                not(canceled()),
+                eq(dependencies.Plan_${{ replace(layer.dependsOnLayer, '-', '_') }}_${{ env }}.result, 'Succeeded'),
+                in(dependencies.Apply_${{ replace(layer.dependsOnLayer, '-', '_') }}_${{ env }}.result, 'Succeeded', 'Skipped')
+              )
+
+      - template: tf-apply.yml
+        parameters:
+          workload: ${{ parameters.workload }}
+          layer: ${{ layer.name }}
+          env: ${{ env }}
+          ServiceConnection: ${{ parameters.ServiceConnection }}
+          AgentPool: ${{ parameters.AgentPool }}
+          layersPath: ${{ parameters.layersPath }}
+          moduleRepositories: ${{ parameters.moduleRepositories }}
+          variableGroupPrefix: ${{ parameters.variableGroupPrefix }}
+          ${{ each setting in layer }}:
+            ${{ if in(setting.key, 'terraformEnvVars', 'terraformPreChecks') }}:
+              ${{ setting.key }}: ${{ setting.value }}
+          dependsOn:
+            - Plan_${{ replace(layer.name, '-', '_') }}_${{ env }}

@@ -1,0 +1,92 @@
+# CI de Devops-Bootstrap : hooks pre-commit sur tout le dépôt, puis génération d'un projet
+# avec scripts/new-project.sh et validation de ce projet (validate + tests mockés).
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pre-commit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install pre-commit and Checkov
+        run: |
+          checkov_version="$(awk '/name: CheckovVersion/ { getline; print $2 }' pipelines/terraform/versions.yml)"
+          pip install --quiet pre-commit "checkov==${checkov_version}"
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/pre-commit
+            ~/.cache/pre-commit-terraform
+          key: pre-commit-${{ runner.os }}-${{ hashFiles('.pre-commit-config.yaml') }}
+
+      # no-commit-to-branch échoue par construction sur un push vers main.
+      - name: pre-commit run --all-files
+        run: pre-commit run --all-files --show-diff-on-failure
+        env:
+          SKIP: no-commit-to-branch
+          # tflint --init : évite la limite de débit anonyme de l'API GitHub.
+          GITHUB_TOKEN: ${{ github.token }}
+
+  scaffold-smoke-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Read tool versions
+        id: versions
+        run: |
+          echo "terraform=$(awk '/name: TerraformVersion/ { getline; print $2 }' pipelines/terraform/versions.yml)" >> "$GITHUB_OUTPUT"
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ steps.versions.outputs.terraform }}
+          terraform_wrapper: false
+
+      - name: Generate a project
+        run: scripts/new-project.sh "$RUNNER_TEMP/demo" --workload smoke --agent-pool ci-pool --vg-prefix ci-tf --git
+
+      - name: No placeholder left
+        run: |
+          if grep -rn --exclude-dir=.git -E '__(PROJECT|AGENT_POOL|SC_NONPROD|SC_PROD|VG_PREFIX)__' "$RUNNER_TEMP/demo"; then
+            exit 1
+          fi
+
+      - name: Pipeline YAML parses
+        run: python3 -c "import glob, sys, yaml; [yaml.safe_load(open(f)) for f in glob.glob(sys.argv[1] + '/**/*.yml', recursive=True)]" "$RUNNER_TEMP/demo"
+
+      - name: Tool versions aligned
+        working-directory: ${{ runner.temp }}/demo
+        run: bash scripts/check-tool-versions.sh
+
+      - name: terraform validate + test (lock files read-only)
+        working-directory: ${{ runner.temp }}/demo
+        run: |
+          set -euo pipefail
+          terraform fmt -check -recursive
+          for dir in modules/naming platform/smoke/foundation platform/smoke/services; do
+            echo "::group::$dir"
+            terraform -chdir="$dir" init -backend=false -input=false -lockfile=readonly -no-color >/dev/null
+            terraform -chdir="$dir" validate -no-color
+            terraform -chdir="$dir" test -no-color
+            echo "::endgroup::"
+          done
