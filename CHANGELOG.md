@@ -3,6 +3,15 @@
 Format [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), versionnement
 [SemVer](https://semver.org/lang/fr/) (voir docs/conventions.md).
 
+## [1.0.1] - 2026-11-24
+
+### Corrigé
+
+- pre-commit : `terraform_providers_lock` épingle `--tool-version` (échec sur un poste ou
+  runner sans Terraform installé) ; vérifié par `check-tool-versions.sh`.
+- `new-project.sh --git` : n'échoue plus sans identité Git configurée (fichiers indexés,
+  commit à faire).
+
 ## [1.0.0] - 2026-11-24
 
 Première version, à partir des templates de mission (`templates` v1.2.x) et du dépôt

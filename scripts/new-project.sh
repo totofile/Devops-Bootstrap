@@ -94,7 +94,11 @@ grep -rlZ -e '__PROJECT__' -e '__AGENT_POOL__' -e '__SC_NONPROD__' -e '__SC_PROD
 if (( do_git )); then
   git -C "$target" init -q -b main
   git -C "$target" add -A
-  git -C "$target" commit -q -m "chore: bootstrap from Devops-Bootstrap ${version}"
+  if git -C "$target" config user.name >/dev/null && git -C "$target" config user.email >/dev/null; then
+    git -C "$target" commit -q -m "chore: bootstrap from Devops-Bootstrap ${version}"
+  else
+    echo "Identité Git absente (user.name / user.email) : fichiers indexés, commit initial à faire." >&2
+  fi
 fi
 
 cat <<EOF

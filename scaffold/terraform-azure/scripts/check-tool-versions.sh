@@ -51,6 +51,7 @@ check() {
 tf="$(pipeline_version TerraformVersion)"
 check "terraform (terraform_fmt)" "$tf" "$(hook_tool_version terraform_fmt)"
 check "terraform (terraform_validate)" "$tf" "$(hook_tool_version terraform_validate)"
+check "terraform (terraform_providers_lock)" "$tf" "$(hook_tool_version terraform_providers_lock)"
 check "tflint" "$(pipeline_version TflintVersion)" "$(hook_tool_version terraform_tflint)"
 check "gitleaks" "$(pipeline_version GitleaksVersion)" "$(repo_rev 'https://github.com/gitleaks/gitleaks')"
 

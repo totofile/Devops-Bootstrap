@@ -44,6 +44,7 @@ repos:
       - id: terraform_providers_lock
         exclude: ^scaffold/terraform-azure/modules/
         args:
+          - --hook-config=--tool-version=1.16.4
           - --hook-config=--mode=check-lockfile-is-cross-platform
           - --args=-platform=linux_amd64
           - --args=-platform=darwin_amd64

@@ -51,6 +51,7 @@ repos:
         args:
           # Compte seulement les checksums h1: par plateforme, sans vérifier leur validité.
           # Générer avec la même liste : terraform providers lock -platform=... (make lock).
+          - --hook-config=--tool-version=1.16.4
           - --hook-config=--mode=check-lockfile-is-cross-platform
           - --args=-platform=linux_amd64
           - --args=-platform=darwin_amd64

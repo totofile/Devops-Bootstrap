@@ -63,7 +63,10 @@ jobs:
           terraform_wrapper: false
 
       - name: Generate a project
-        run: scripts/new-project.sh "$RUNNER_TEMP/demo" --workload smoke --agent-pool ci-pool --vg-prefix ci-tf --git
+        run: |
+          git config --global user.name "ci"
+          git config --global user.email "ci@users.noreply.github.com"
+          scripts/new-project.sh "$RUNNER_TEMP/demo" --workload smoke --agent-pool ci-pool --vg-prefix ci-tf --git
 
       - name: No placeholder left
         run: |
