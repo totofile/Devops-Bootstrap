@@ -1,0 +1,107 @@
+# =============================================================================
+# tf-ci.yml — Contrôles statiques Terraform pour la build validation des PR.
+# Sans accès Azure ni backend. Mêmes règles que pre-commit en local : la CI
+# reste l'autorité finale (les hooks locaux peuvent être contournés).
+# Le dépôt appelant porte ses propres .tflint.hcl et .checkov.yaml à la racine.
+#
+# Ordre : fmt → validate → tflint → checkov → gitleaks.
+# pre-commit et terraform test (*.tftest.hcl) ne tournent qu'en local, jamais ici.
+# Les contrôles les plus rapides et les plus fréquents en échec passent d'abord.
+# =============================================================================
+
+parameters:
+  # Dossiers (relatifs à la racine) où chercher les modules à valider.
+  - name: terraformPaths
+    type: object
+    default: [platform, modules]
+
+  # true pour des root modules (lock file commité) ; false pour des modules partagés sans lock file.
+  - name: lockfileReadonly
+    type: boolean
+    default: true
+
+  # Cache des providers indexé sur les lock files : à désactiver s'il n'y en a aucun.
+  - name: providerCache
+    type: boolean
+    default: true
+
+  # Le job appelant doit déclarer « uses: repositories » pour ces dépôts (voir tf-git-modules.yml).
+  - name: gitModules
+    type: boolean
+    default: false
+
+steps:
+  - checkout: self
+    fetchDepth: 1
+
+  - template: tf-tools.yml
+    parameters:
+      providerCache: ${{ parameters.providerCache }}
+      tflint: true
+      checkov: true
+      gitleaks: true
+
+  - ${{ if parameters.gitModules }}:
+    - template: tf-git-modules.yml
+
+  # Corriger en local avec terraform fmt -recursive (ou pre-commit run -a).
+  - bash: terraform fmt -check -recursive -diff
+    displayName: terraform fmt -check
+
+  # Chaque dossier contenant des .tf : init sans backend puis validate.
+  - bash: |
+      set -uo pipefail
+      lock_args=()
+      [[ "${LOCKFILE_READONLY}" == "True" ]] && lock_args=(-lockfile=readonly)
+      failed=()
+      found=0
+      for root in ${TERRAFORM_PATHS}; do
+        [[ -d "$root" ]] || continue
+        while IFS= read -r dir; do
+          found=1
+          echo "##[group]$dir"
+          if terraform -chdir="$dir" init -backend=false -input=false "${lock_args[@]}" -no-color >/dev/null \
+            && terraform -chdir="$dir" validate -no-color; then
+            :
+          else
+            failed+=("$dir")
+          fi
+          echo "##[endgroup]"
+        done < <(find "$root" -name '*.tf' -not -path '*/.terraform/*' -printf '%h\n' | sort -u)
+      done
+      (( found )) || { echo "Aucun module Terraform."; exit 0; }
+      if (( ${#failed[@]} )); then
+        printf '##vso[task.logissue type=error]terraform validate en échec : %s\n' "${failed[@]}"
+        exit 1
+      fi
+    displayName: terraform validate
+    env:
+      TERRAFORM_PATHS: ${{ join(' ', parameters.terraformPaths) }}
+      LOCKFILE_READONLY: ${{ parameters.lockfileReadonly }}
+      ${{ if parameters.gitModules }}:
+        GIT_CONFIG_COUNT: '2'
+        GIT_CONFIG_KEY_0: url.$(TfGitHttpsPrefix).insteadOf
+        GIT_CONFIG_VALUE_0: $(TfGitSshPrefix)
+        GIT_CONFIG_KEY_1: http.$(TfGitHttpsPrefix).extraheader
+        GIT_CONFIG_VALUE_1: 'AUTHORIZATION: bearer $(System.AccessToken)'
+
+  - bash: |
+      set -euo pipefail
+      tflint --init --config="$(Build.SourcesDirectory)/.tflint.hcl"
+      tflint --recursive --config="$(Build.SourcesDirectory)/.tflint.hcl" --format=compact
+    # Plugins restaurés depuis le cache (tf-tools.yml) : tflint --init ne télécharge qu'en cas de miss.
+    displayName: tflint
+
+  # Exceptions globales dans .checkov.yaml ; exceptions de ressource inline, toutes justifiées.
+  - bash: checkov --directory . --config-file .checkov.yaml
+    displayName: checkov (code)
+    ${{ if parameters.gitModules }}:
+      env:
+        GIT_CONFIG_COUNT: '2'
+        GIT_CONFIG_KEY_0: url.$(TfGitHttpsPrefix).insteadOf
+        GIT_CONFIG_VALUE_0: $(TfGitSshPrefix)
+        GIT_CONFIG_KEY_1: http.$(TfGitHttpsPrefix).extraheader
+        GIT_CONFIG_VALUE_1: 'AUTHORIZATION: bearer $(System.AccessToken)'
+
+  - bash: gitleaks dir . --redact --no-banner
+    displayName: gitleaks (secrets)

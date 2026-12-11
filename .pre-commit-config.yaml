@@ -1,10 +1,13 @@
-# Hooks de CE dépôt (Devops-Bootstrap). Le scaffold porte sa propre configuration :
-# scaffold/terraform-azure/.pre-commit-config.yaml (celle copiée dans les projets).
+# Hooks locaux : retour rapide avant commit/push. La CI (pipelines/ci.yml) reste l'autorité finale.
+# Versions alignées avec pipelines/templates/terraform/versions.yml (contrôlé par le hook tool-versions).
+#
+#   pip install pre-commit && pre-commit install --install-hooks && pre-commit run -a
 default_install_hook_types: [pre-commit, commit-msg, pre-push]
 default_stages: [pre-commit]
 minimum_pre_commit_version: "4.0.0"
 
 repos:
+  # Hygiène fichiers et Git.
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v6.0.0
     hooks:
@@ -24,12 +27,13 @@ repos:
       - id: no-commit-to-branch
         args: [--branch, main]
 
+  # Détection de secrets (mêmes règles qu'en CI).
   - repo: https://github.com/gitleaks/gitleaks
     rev: v8.30.1
     hooks:
       - id: gitleaks
 
-  # Code Terraform du scaffold, avec les configurations TFLint/Checkov du scaffold.
+  # Terraform : format, validation, lock file multi-plateforme, lint, conformité.
   - repo: https://github.com/antonbabenko/pre-commit-terraform
     rev: v1.109.1
     hooks:
@@ -42,8 +46,11 @@ repos:
           - --hook-config=--retry-once-with-cleanup=true
           - --tf-init-args=-backend=false
       - id: terraform_providers_lock
-        exclude: ^scaffold/terraform-azure/modules/
+        # Les modules partagés ne portent pas de lock file : seul le root module appelant épingle les providers.
+        exclude: ^modules/
         args:
+          # Compte seulement les checksums h1: par plateforme, sans vérifier leur validité.
+          # Générer avec la même liste : terraform providers lock -platform=<os_arch>.
           - --hook-config=--tool-version=1.16.4
           - --hook-config=--mode=check-lockfile-is-cross-platform
           - --args=-platform=linux_amd64
@@ -53,29 +60,28 @@ repos:
       - id: terraform_tflint
         args:
           - --hook-config=--tool-version=0.64.0
-          - --args=--config=__GIT_WORKING_DIR__/scaffold/terraform-azure/.tflint.hcl
+          - --args=--config=__GIT_WORKING_DIR__/.tflint.hcl
       - id: terraform_checkov
         args:
-          - --args=--config-file=__GIT_WORKING_DIR__/scaffold/terraform-azure/.checkov.yaml
+          - --args=--config-file=__GIT_WORKING_DIR__/.checkov.yaml
 
+  # Scripts shell (scripts/, hooks).
   - repo: https://github.com/shellcheck-py/shellcheck-py
     rev: v0.11.0.1
     hooks:
       - id: shellcheck
 
+  # Conventions d'équipe.
   - repo: local
     hooks:
-      # Les deux configurations pre-commit (racine et scaffold) suivent pipelines/terraform/versions.yml.
       - id: tool-versions
         name: Tool versions aligned (pre-commit <-> pipelines)
-        language: system
-        entry: >-
-          bash -c 'set -e; s=scaffold/terraform-azure/scripts/check-tool-versions.sh;
-          bash "$s" pipelines/terraform/versions.yml .pre-commit-config.yaml;
-          bash "$s" pipelines/terraform/versions.yml scaffold/terraform-azure/.pre-commit-config.yaml'
-        files: (^|/)(\.pre-commit-config\.yaml|versions\.yml)$
+        language: script
+        entry: scripts/check-tool-versions.sh
+        files: ^(\.pre-commit-config\.yaml|pipelines/templates/terraform/versions\.yml)$
         pass_filenames: false
 
+      # Header type(scope)!: description ; commits Merge/Revert générés par Git tolérés.
       - id: conventional-commit
         name: Commit message follows Conventional Commits
         language: pygrep

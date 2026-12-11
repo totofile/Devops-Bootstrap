@@ -1,0 +1,12 @@
+# Versions des outils, communes à la CI et à la CD.
+# Source de vérité côté pipeline : garder alignée avec .pre-commit-config.yaml
+# (vérifié par scripts/check-tool-versions.sh, hook pre-commit local).
+variables:
+  - name: TerraformVersion
+    value: 1.16.4
+  - name: TflintVersion
+    value: 0.64.0
+  - name: CheckovVersion
+    value: 3.3.19
+  - name: GitleaksVersion
+    value: 8.30.1

@@ -1,0 +1,31 @@
+# Workload example (nonprod). Une service connection par niveau d'environnement.
+# Aucun apply en PR ; sur main, apply après approbation de l'environnement ADO.
+
+trigger:
+  branches:
+    include: [main]
+  paths:
+    include:
+      - platform/example
+      - modules
+      - pipelines/templates/terraform
+
+parameters:
+  - name: allowDestroy
+    displayName: Autoriser l'apply d'un plan avec suppression ou remplacement (relu)
+    type: boolean
+    default: false
+
+stages:
+  # Plusieurs parents, ou un parent dans un autre environnement : utiliser tf-map-stages.yml.
+  - template: /pipelines/templates/terraform/tf-map-layers-envs.yml
+    parameters:
+      workload: example
+      variableGroupPrefix: __VG_PREFIX__
+      blockOnDestroy: ${{ not(parameters.allowDestroy) }}
+      envs: [dev]
+      layers:
+        - name: foundation
+          dependsOnLayer: ''
+      ServiceConnection: __SC_NONPROD__
+      AgentPool: __AGENT_POOL__
