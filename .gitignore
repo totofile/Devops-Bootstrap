@@ -4,6 +4,10 @@
 crash.log
 crash.*.log
 
+# Tests Terraform : locaux uniquement
+*.tftest.hcl
+*.tftest.json
+
 # States : toujours dans le backend distant
 *.tfstate
 *.tfstate.*

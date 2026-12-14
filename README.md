@@ -1,118 +1,82 @@
-# Devops-Bootstrap
+# Bootstrap Terraform / Azure DevOps
 
-Socle pour démarrer un projet IaC **Terraform / Azure / Azure DevOps** avec, dès le
-premier commit : pipelines CI/CD optimisés, pre-commit, lint, scans de sécurité,
-tests Terraform, conventions et documentation.
-
-Issu de pratiques éprouvées en mission (landing zones Azure), généralisé et sans
-référence client.
-
-```mermaid
-flowchart LR
-    B[Devops-Bootstrap] -->|scripts/new-project.sh| P[Nouveau dépôt]
-    P --> L[pre-commit local]
-    P --> CI[CI : fmt, validate, test, TFLint, Checkov, gitleaks]
-    P --> CD[CD : Plan par layer → approbation → Apply du plan publié]
-```
+Squelette à copier pour démarrer un projet Terraform sur Azure, déployé par Azure DevOps.
 
 ## Démarrer un projet
 
+Copier les fichiers versionnés, sans l'historique Git :
+
 ```bash
-git clone git@github.com:totofile/Devops-Bootstrap.git
-cd Devops-Bootstrap
-scripts/new-project.sh ~/work/mon-projet \
-  --workload connectivity \
-  --agent-pool mdp-mon-projet \
-  --sc-nonprod sc-mon-projet-nonprod \
-  --sc-prod sc-mon-projet-prod \
-  --vg-prefix mon-projet-tf \
-  --git
+mkdir ../mon-projet && git archive HEAD | tar -x -C ../mon-projet
 ```
 
-Puis dans le projet : `make setup && make check`, et la configuration Azure DevOps de
-[docs/azure-devops-setup.md](docs/azure-devops-setup.md).
+Dans le nouveau dossier, faire le premier commit, puis :
 
-## Ce que contient un projet généré
+1. Remplacer les valeurs `__...__` (les retrouver : `grep -rn "__[A-Z_]*__" pipelines platform`).
 
-| Élément | Détail |
-| --- | --- |
-| Pipelines | `ci.yml` (build validation) + un pipeline par workload et niveau d'environnement |
-| Templates | `tf-ci`, `tf-plan`, `tf-apply`, orchestrateurs DAG, outils, modules git, providers |
-| Qualité locale | pre-commit : hygiène, gitleaks, fmt, validate, lock file, TFLint, Checkov, shellcheck, versions, Conventional Commits, nom de branche |
-| Terraform | layers `foundation` → `services` (contrat par data source), module `naming`, lock files 4 plateformes |
-| Tests | `terraform test` avec `mock_provider`, découverts automatiquement en CI |
-| Outillage | `Makefile` (`setup`, `check`, `test`, `lock`...), `scripts/check-tool-versions.sh` |
-| Gouvernance | template de PR, `.gitignore` adapté aux tfvars versionnés, `.editorconfig`, `.gitattributes` |
+   | Valeur | Signification |
+   | --- | --- |
+   | `__AGENT_POOL__` | Agent pool Azure DevOps |
+   | `__SC_NONPROD__`, `__SC_PROD__` | Service connections |
+   | `__VG_PREFIX__` | Préfixe des variable groups |
 
-## Contenu du dépôt
+2. Renommer le workload `example` : dossier `platform/example`, fichiers et contenu de ses pipelines.
+3. Renseigner `subscription_id` dans `tfvars/<env>.tfvars`.
+4. Suivre [docs/azure-devops-setup.md](docs/azure-devops-setup.md).
+5. Installer les hooks locaux : `pip install pre-commit && pre-commit install --install-hooks`.
+
+## Contenu
 
 ```text
-.
-├── pipelines/terraform/          # templates Azure DevOps (source, copiés dans chaque projet)
-├── scaffold/terraform-azure/     # squelette de projet (configs, exemple Terraform, pipelines)
-├── scripts/new-project.sh        # génère un projet à partir des deux dossiers ci-dessus
-├── docs/
-│   ├── pipelines-terraform.md    # fonctionnement CI/CD, DAG, plan/apply, sécurité
-│   ├── pre-commit.md             # hooks locaux
-│   ├── azure-devops-setup.md     # prérequis ADO : SC OIDC, backend, groups, environnements, policies
-│   ├── conventions.md            # Git, arborescence, nommage, secrets, versionnement
-│   └── testing.md                # stratégie terraform test avec mocks
-├── .github/workflows/ci.yml      # CI de ce dépôt : pre-commit + smoke test du scaffold
-└── CHANGELOG.md
+.pre-commit-config.yaml, .tflint.hcl, .checkov.yaml   # qualité
+pipelines/ci.yml                                      # build validation des PR
+pipelines/templates/terraform/                        # templates partagés
+platform/<workload>/<layer>/                          # un layer = un state
+platform/<workload>/pipelines/                        # un pipeline par niveau d'environnement
 ```
 
-## Principes
+| Template | Rôle |
+| --- | --- |
+| `tf-ci.yml` | fmt, validate, TFLint, Checkov, gitleaks, sans accès Azure |
+| `tf-map-layers-envs.yml` | Enchaîne plan et apply des layers, un parent au plus par layer |
+| `tf-map-stages.yml` | Pareil, avec plusieurs parents ou un parent dans un autre environnement |
+| `tf-plan.yml`, `tf-apply.yml` | Un stage plan et un stage apply par layer et environnement |
+| `tf-git-modules.yml` | Accès aux modules Terraform d'un autre dépôt Azure Repos |
+| `tf-tools.yml`, `versions.yml` | Installation, cache et versions des outils |
 
-1. CI sans accès Azure ; CD = plan par layer, apply du plan publié, jamais en PR ni hors `main`.
-2. Un layer = un root module = un state ; dépendances par data sources, pas de remote state.
-3. Approbation, branch control et exclusive lock sur chaque environnement ADO.
-4. Suppressions/remplacements bloqués par défaut, autorisés explicitement après relecture.
-5. OIDC partout, une identité par niveau d'environnement, aucun secret dans le dépôt.
-6. Versions d'outils centralisées et vérifiées entre local et pipeline ; binaires vérifiés SHA-256 et mis en cache.
+## Fonctionnement
 
-Détails : [docs/pipelines-terraform.md](docs/pipelines-terraform.md).
-
-## Templates : copie ou référence
-
-Par défaut `new-project.sh` **copie** les templates dans `pipelines/templates/terraform/`
-du projet (avec `BOOTSTRAP_VERSION`) : aucun accès inter-dépôt à configurer, adapté
-quand ce dépôt est sur GitHub et le projet sur Azure Repos.
-
-Pour plusieurs projets dans la même organisation ADO, importer ce dépôt dans Azure Repos
-et le **référencer** par tag :
-
-```yaml
-resources:
-  repositories:
-    - repository: templates
-      type: git
-      name: <projet>/Devops-Bootstrap
-      ref: refs/tags/v1.0.0
-
-stages:
-  - template: pipelines/terraform/tf-map-layers-envs.yml@templates
-    parameters: { ... }
+```mermaid
+flowchart LR
+    PR[Pull Request] --> CI[CI + plan]
+    CI -->|merge sur main| P[Plan]
+    P -->|suppression ou remplacement| X[Apply bloqué]
+    P -->|sinon| A[Approbation ADO]
+    A --> AP[Apply du plan publié]
 ```
 
-Règles de versionnement : [docs/conventions.md](docs/conventions.md#versionner-des-templates-partagés).
+- Apply sur `main` uniquement, jamais en PR, et toujours à partir du plan publié.
+- Apply bloqué si le plan supprime ou remplace une ressource. Après relecture, relancer le
+  pipeline avec `allowDestroy` coché.
+- State : `<layer>-<env>.tfstate`, dans le container du workload, avec authentification Entra ID.
+- Entre layers : data sources Azure, pas de `terraform_remote_state`.
+- Secrets : Library Azure DevOps, transmis par `terraformEnvVars` (`TF_VAR_*`).
 
-## Développer ce dépôt
+## En local uniquement
 
-```bash
-pre-commit install --install-hooks
-pre-commit run -a
-scripts/new-project.sh /tmp/demo --git && make -C /tmp/demo check
-```
+- **pre-commit** : `pre-commit run -a`. Ses versions d'outils doivent rester égales à celles de
+  `versions.yml` ; un hook le vérifie.
+- **terraform test** : les `*.tftest.hcl` sont ignorés par Git.
 
-Toute modification de version d'outil touche `pipelines/terraform/versions.yml`, le
-`.pre-commit-config.yaml` racine et celui du scaffold (vérifié par le hook
-`tool-versions`).
+Aucun pipeline ne lance l'un ou l'autre.
 
-## Roadmap
+## Ajouter un layer
 
-- Pipeline de détection de drift planifié (plan `-detailed-exitcode` sur `main`, notification).
-- Commentaire du résumé de plan sur la PR (API ADO).
-- Terraform de bootstrap du backend (storage account, private endpoint, RBAC).
-- Scaffold `terraform-docs` pour les README de modules.
-- Variante GitHub Actions des templates.
-- Templates hors Terraform (Ansible, conteneurs).
+1. Copier `platform/example/foundation`.
+2. Après un changement de provider, régénérer le lock file dans le layer :
+
+   ```bash
+   terraform init -backend=false -upgrade && terraform providers lock -platform=linux_amd64 -platform=darwin_amd64 -platform=darwin_arm64 -platform=windows_amd64
+   ```
+
+3. Déclarer le layer et son `dependsOnLayer` dans les pipelines du workload.
